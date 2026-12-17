@@ -1,0 +1,48 @@
+server:
+  port: 8081
+spring:
+  application:
+    name: hmdp
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://127.0.0.1:3306/hmdp?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: root
+    password: ${MYSQL_PASSWORD:}
+  redis:
+    host: 127.0.0.1
+    port: 6379
+    lettuce:
+      pool:
+        max-active: 200
+        max-idle: 100
+        min-idle: 50
+        time-between-eviction-runs: 10s
+  jackson:
+    default-property-inclusion: non_null # JSON处理时忽略非空字段
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: guest
+    password: ${RABBITMQ_PASSWORD:guest}
+    virtual-host: /
+    listener:
+      simple:
+        prefetch: 1 # 每次只取1条消息
+        acknowledge-mode: manual
+        # 手动确认 消费者处理完秒杀下单逻辑（扣库存、创订单）并确认成
+        #功后，才手动给 MQ 发一个 “确认信号”，MQ 收到信号后才删除这条消息
+        retry:
+          enabled: true # 开启重试
+          initial-interval: 1000ms # 初始重试间隔
+          multiplier: 2 # 重试间隔倍数
+          max-attempts: 3 # 最大重试次数
+          stateless: true # 无状态重试
+    publisher-confirm-type: correlated # 开启confirm机制
+    publisher-returns: true # 开启return机制
+mybatis-plus:
+  type-aliases-package: com.hmdp.entity # 别名扫描包
+logging:
+  level:
+    com.hmdp: debug
+  pattern:
+    dateformat: mm:ss.SSS

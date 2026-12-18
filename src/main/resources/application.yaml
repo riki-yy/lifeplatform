@@ -20,6 +20,8 @@ spring:
   jackson:
     default-property-inclusion: non_null # JSON处理时忽略非空字段
   rabbitmq:
+    template:
+      mandatory: true
     host: localhost
     port: 5672
     username: guest
@@ -46,3 +48,12 @@ logging:
     com.hmdp: debug
   pattern:
     dateformat: mm:ss.SSS
+seckill:
+  outbox:
+    enabled: true
+    scan-interval-ms: 100
+    batch-size: 32
+    lease-time-ms: 10000
+    confirm-timeout-ms: 3000
+    max-in-flight: 64
+    max-pending-messages: 100000

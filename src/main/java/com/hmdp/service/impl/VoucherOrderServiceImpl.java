@@ -2,19 +2,23 @@ package com.hmdp.service.impl;
 
 import cn.hutool.core.bean.BeanUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.benchmark.BenchmarkTimings;
 import com.hmdp.dto.Result;
 import com.hmdp.dto.SeckillOrderMessage;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
-import com.hmdp.mq.SeckillOrderProducer;
+import com.hmdp.mq.SeckillOutboxSettings;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.hmdp.utils.RedisIdWorker;
+import com.hmdp.utils.RedisScriptLoader;
 import com.hmdp.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
-import org.springframework.core.io.ClassPathResource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.connection.stream.*;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -26,6 +30,7 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -53,15 +58,16 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Resource
     private StringRedisTemplate stringRedisTemplate;
     @Resource
-    private SeckillOrderProducer seckillOrderProducer;
+    private ObjectMapper objectMapper;
 
-    private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
+    @Resource
+    private SeckillOutboxSettings outboxSettings;
 
-    static {
-        SECKILL_SCRIPT = new DefaultRedisScript<>();
-        SECKILL_SCRIPT.setLocation(new ClassPathResource("seckill.lua"));
-        SECKILL_SCRIPT.setResultType(Long.class);
-    }
+    @Autowired(required = false)
+    private BenchmarkTimings timings;
+
+    private static final DefaultRedisScript<Long> SECKILL_SCRIPT =
+            RedisScriptLoader.preload("seckill.lua", Long.class);
 
 
     private static final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor();
@@ -131,40 +137,103 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @Override
     public Result seckillVoucher(Long voucherId) {
+        if (timings == null) {
+            return runSeckill(voucherId, true, true);
+        }
+        long start = timings.detailStart();
+        try {
+            return runSeckill(voucherId, true, true);
+        } finally {
+            timings.detail("service", start);
+        }
+    }
 
-        //通过threadlocal获取当前用户id
+    public Result benchmarkSeckill(Long voucherId, boolean generateId, boolean publish) {
+        if (timings == null) {
+            throw new IllegalStateException("Benchmark profile required");
+        }
+        return runSeckill(voucherId, generateId, publish);
+    }
+
+    private Result runSeckill(Long voucherId, boolean generateId, boolean stageOrder) {
         Long userId = UserHolder.getUser().getId();
+        long orderId = 0;
+        if (generateId) {
+            orderId = nextOrderId();
+        }
+        String messageJson = "";
+        if (stageOrder) {
+            long start = timings == null ? 0 : timings.detailStart();
+            String messageId = UUID.randomUUID().toString();
+            if (timings != null) {
+                timings.detail("uuid", start);
+                start = timings.detailStart();
+            }
+            SeckillOrderMessage message = new SeckillOrderMessage(orderId, userId, voucherId, messageId);
+            if (timings != null) {
+                timings.detail("message", start);
+                start = timings.detailStart();
+            }
+            try {
+                messageJson = objectMapper.writeValueAsString(message);
+                if (timings != null) {
+                    timings.detail("json", start);
+                }
+            } catch (JsonProcessingException e) {
+                log.error("秒杀订单消息序列化失败 orderId={}", orderId, e);
+                return Result.fail("系统繁忙，请稍后重试");
+            }
+        }
+        return executeSeckill(voucherId, userId, orderId, messageJson, stageOrder);
+    }
+
+    public Result benchmarkPreparedSeckill(Long voucherId, long orderId, String json,
+                                           int idStart, int idEnd) {
+        if (timings == null) {
+            throw new IllegalStateException("Benchmark profile required");
+        }
+        Long userId = UserHolder.getUser().getId();
+        if (idStart >= 0) {
+            orderId = nextOrderId();
+            long start = timings.detailStart();
+            json = json.substring(0, idStart) + orderId + json.substring(idEnd);
+            timings.detail("template", start);
+        }
+        return executeSeckill(voucherId, userId, orderId, json, true);
+    }
+
+    private long nextOrderId() {
+        long start = timings == null ? 0 : System.nanoTime();
         long orderId = redisIdWorker.nextId("order");
-        // 1.执行lua脚本
-        Long result = stringRedisTemplate.execute(
-                SECKILL_SCRIPT,
-                Collections.emptyList(),
-                voucherId.toString(), userId.toString(), String.valueOf(orderId)
-        );
-        int r = result.intValue();
-        // 2.判断结果是否为0
-        if (r != 0) {
-            // 2.1.不为0 ，代表没有购买资格
-            log.info("库存不足或不能重复下单，订单ID: {}，用户ID: {}，优惠券ID: {}", orderId, userId, voucherId);
-            return Result.fail(r == 1 ? "库存不足" : "不能重复下单");
-
+        if (timings != null) {
+            timings.record("id", start);
         }
+        return orderId;
+    }
 
-        // 3.有购买资格，发送消息到MQ
-
-        // 3.1.创建消息对象
-        SeckillOrderMessage message = new SeckillOrderMessage(orderId, userId, voucherId, null);
-        //成功发送给mq就返回成功
-        boolean sendSuccess = seckillOrderProducer.sendSeckillOrderMessage(message);
-        if (!sendSuccess) {
-            // 发送失败，回滚Redis库存（需要额外实现补偿机制）
-            //就回滚redis中的库存还有删除这个商品的用户已购买的用户id 使 用户能够重新下单。
-
-            log.error("秒杀订单消息发送失败，订单ID: {}，用户ID: {}，优惠券ID: {}", orderId, userId, voucherId);
-            return Result.fail("系统繁忙，请稍后重试");
+    private Result executeSeckill(Long voucherId, Long userId, long orderId, String messageJson, boolean stageOrder) {
+        long luaStart = timings == null ? 0 : System.nanoTime();
+        Long result = stringRedisTemplate.execute(SECKILL_SCRIPT,
+                Collections.singletonList(SeckillOutboxSettings.PENDING_KEY),
+                voucherId.toString(), userId.toString(), messageJson,
+                Integer.toString(outboxSettings.getMaxPendingMessages()),
+                stageOrder ? "outbox" : "benchmark");
+        if (timings != null) {
+            timings.record("lua", luaStart);
         }
-        // 4.返回订单id 显示给前端的
-        return Result.ok(orderId);
+        if (Long.valueOf(0).equals(result)) {
+            return Result.ok(orderId);
+        }
+        if (Long.valueOf(1).equals(result)) {
+            return Result.fail("库存不足");
+        }
+        if (Long.valueOf(2).equals(result)) {
+            return Result.fail("不能重复下单");
+        }
+        if (!Long.valueOf(3).equals(result)) {
+            log.error("秒杀 Redis 数据或参数异常 code={} voucherId={}", result, voucherId);
+        }
+        return Result.fail("系统繁忙，请稍后重试");
     }
 
     /*@Override

@@ -1,0 +1,19 @@
+server:
+  address: 127.0.0.1
+  port: 18081
+  tomcat:
+    mbeanregistry:
+      enabled: true
+spring:
+  datasource:
+    url: jdbc:mysql://127.0.0.1:13306/hmdp_bench?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: root
+    password: benchmark
+  redis:
+    port: 16379
+  rabbitmq:
+    host: 127.0.0.1
+    port: 15673
+    username: benchmark
+    password: benchmark
+    virtual-host: hmdp_bench
